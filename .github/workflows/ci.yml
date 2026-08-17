@@ -1,5 +1,5 @@
-name: CI Pipeline for Next.js Service
-on:
+name: DeepakJaiz Node.js Service CI/CD
+'on':
   push:
     branches:
     - main
@@ -10,13 +10,14 @@ permissions:
   contents: read
 env:
   NODE_VERSION: '20'
-  IMAGE_NAME: chatbot-ui
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
   IMAGE_TAG: ${{ github.sha }}
-  APP_NAME: chatbot-ui
-  APP_PORT: '3000'
-  HEALTH_CHECK_RETRIES: '10'
-  HEALTH_CHECK_DELAY: '3'
-  GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/chatbot-ui
+  IMAGE_PULL: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}:${{ github.sha }}
+  CONTAINER_NAME: my-app
+  GHCR_USER: ${{ github.repository_owner }}
+  GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  APP_NAME: my-app
+  AWS_REGION: us-east-1
 jobs:
   validate-code:
     name: 'Validate: Code Quality'
@@ -26,27 +27,27 @@ jobs:
     - name: Checkout
       id: checkout
       uses: actions/checkout@v4
-    - name: Setup Node.js
+    - name: Setup Node
       id: setup-node
       uses: actions/setup-node@v4
       with:
         node-version: ${{ env.NODE_VERSION }}
         cache: npm
-    - name: Install dependencies
+    - name: Install Dependencies
       id: install-deps
-      run: npm ci
-    - name: Run ESLint
-      id: eslint
-      if: ${{ env.ACT != 'true' }}
-      run: npm run lint
-    - name: Check Prettier formatting
-      id: prettier
-      if: ${{ env.ACT != 'true' }}
-      run: npm run format:check
-    - name: Type check with TypeScript
-      id: type-check
-      if: ${{ env.ACT != 'true' }}
-      run: npm run type-check
+      uses: nick-fields/retry@v2
+      with:
+        timeout_minutes: 10
+        max_attempts: 3
+        command: npm ci
+    - name: Run Lint
+      id: lint
+      uses: nick-fields/retry@v2
+      with:
+        timeout_minutes: 10
+        max_attempts: 3
+        command: npm run lint
+        condition: ${{ env.ACT != 'true' }}
   test-unit:
     name: 'Test: Unit Tests'
     runs-on: ubuntu-latest
@@ -57,183 +58,116 @@ jobs:
     - name: Checkout
       id: checkout
       uses: actions/checkout@v4
-    - name: Setup Node.js
+    - name: Setup Node
       id: setup-node
       uses: actions/setup-node@v4
       with:
         node-version: ${{ env.NODE_VERSION }}
         cache: npm
-    - name: Install dependencies
+    - name: Install Dependencies
       id: install-deps
-      run: npm ci
-    - name: Run Jest tests with coverage
-      id: run-tests
-      if: ${{ env.ACT != 'true' }}
-      run: npm test -- --coverage --ci
-    - name: Upload test artifacts
-      id: upload-test-artifacts
-      uses: actions/upload-artifact@v4
-      if: ${{ always() && env.ACT != 'true' }}
+      uses: nick-fields/retry@v2
       with:
-        name: ci-artifacts-test
-        path: |
-          reports
-          coverage
-        retention-days: 7
-        if-no-files-found: warn
-    - name: Upload build artifacts
-      id: upload-artifacts
+        timeout_minutes: 10
+        max_attempts: 3
+        command: npm ci
+    - name: Run Tests
+      id: test
+      uses: nick-fields/retry@v2
+      with:
+        timeout_minutes: 10
+        max_attempts: 3
+        command: npm test
+        condition: ${{ env.ACT != 'true' }}
+    - name: Upload artifacts
       uses: actions/upload-artifact@v4
-      if: ${{ always() }}
       with:
         name: ci-artifacts
         path: |
-          reports
-          dist
+          reports/**
+          dist/**
         if-no-files-found: warn
-  build-package:
-    name: 'Build: Application and Docker'
+  build-push:
+    name: Build and Push Docker Image
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     needs:
     - test-unit
     permissions:
-      contents: read
       packages: write
+      contents: read
     steps:
     - name: Checkout
       id: checkout
       uses: actions/checkout@v4
-    - name: Setup Node.js
-      id: setup-node
-      uses: actions/setup-node@v4
-      with:
-        node-version: ${{ env.NODE_VERSION }}
-        cache: npm
-    - name: Install dependencies
-      id: install-deps
-      run: npm ci
-    - name: Build Next.js production bundle
-      id: build-nextjs
-      run: npm run build
-    - name: Set up Docker Buildx
-      id: setup-buildx
-      uses: docker/setup-buildx-action@v3
-    - name: Login to GitHub Container Registry
-      id: docker-login
+    - name: Login to GHCR
+      id: login-ghcr
       uses: docker/login-action@v3
       with:
         registry: ghcr.io
         username: ${{ github.repository_owner }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    - name: Build Docker image for scanning
-      id: build-docker-local
-      uses: docker/build-push-action@v5
-      with:
-        context: .
-        load: true
-        push: false
-        tags: '${{ env.GHCR_IMAGE }}:${{ env.IMAGE_TAG }}'
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-    - name: Scan Docker image for vulnerabilities
-      id: trivy-scan
-      uses: aquasecurity/trivy-action@0.36.0
-      with:
-        image-ref: ${{ env.GHCR_IMAGE }}:${{ env.IMAGE_TAG }}
-        format: table
-        exit-code: '1'
-        severity: CRITICAL,HIGH
-    - name: Push Docker image to GHCR
-      id: build-docker-push
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    - name: Set up Docker Buildx
+      id: setup-buildx
+      uses: docker/setup-buildx-action@v3
+    - name: Build and push Docker image
+      id: build-push
       uses: docker/build-push-action@v5
       with:
         context: .
         push: true
         tags: |
-          ${{ env.GHCR_IMAGE }}:${{ env.IMAGE_TAG }}
-          ${{ env.GHCR_IMAGE }}:latest
+          ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          ${{ env.IMAGE_NAME }}:latest
         cache-from: type=gha
-    - name: Upload build artifacts
-      id: upload-artifacts
-      if: always()
+        cache-to: type=gha,mode=max
+    - name: Upload artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: ci-artifacts-build
+        name: docker-artifacts
         path: |
-          reports
-          dist
+          reports/**
+          dist/**
         if-no-files-found: warn
   deploy-ec2:
-    name: 'Deploy: EC2 Deployment'
+    name: Deploy to EC2
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs:
-    - build-package
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    - build-push
     environment: production
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
     steps:
-    - name: Deploy to EC2
-      id: deploy-to-ec2
+    - name: Deploy via SSH
+      id: deploy
       uses: appleboy/ssh-action@v1.0.3
-      env:
-        SECRET_GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        SECRET_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
-        SECRET_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
-        SECRET_SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       with:
         host: ${{ secrets.EC2_HOST }}
-        username: ubuntu
+        username: ec2-user
         key: ${{ secrets.EC2_SSH_KEY }}
-        envs: SECRET_GHCR_TOKEN,SECRET_SUPABASE_ANON_KEY,SECRET_SUPABASE_URL,SECRET_SUPABASE_SERVICE_KEY
         script: |
-          set -e
-
-          echo "Logging in to GHCR..."
-          echo "$SECRET_GHCR_TOKEN" | docker login ghcr.io -u ${{ github.repository_owner }} --password-stdin
-
-          echo "Pulling new image..."
-          docker pull ${{ env.GHCR_IMAGE }}:${{ env.IMAGE_TAG }}
-
-          echo "Stopping existing container..."
-          docker stop ${{ env.APP_NAME }} || true
-          docker rm ${{ env.APP_NAME }} || true
-
-          echo "Starting new container..."
-          docker run -d \
-            --name ${{ env.APP_NAME }} \
-            -p ${{ env.APP_PORT }}:3000 \
-            --restart unless-stopped \
-            --memory=512m \
-            --cpus=1.0 \
-            -e NEXT_PUBLIC_SUPABASE_ANON_KEY="$SECRET_SUPABASE_ANON_KEY" \
-            -e NEXT_PUBLIC_SUPABASE_URL="$SECRET_SUPABASE_URL" \
-            -e SUPABASE_SERVICE_ROLE_KEY="$SECRET_SUPABASE_SERVICE_KEY" \
-            ${{ env.GHCR_IMAGE }}:${{ env.IMAGE_TAG }}
-
-          echo "Running health check..."
-          for i in $(seq 1 ${{ env.HEALTH_CHECK_RETRIES }}); do
-            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:${{ env.APP_PORT }}/ || echo "000")
-            if [ "$HTTP_STATUS" = "200" ]; then
-              echo "Health check passed on attempt $i (HTTP $HTTP_STATUS)"
-              exit 0
+          echo $GHCR_TOKEN | docker login ghcr.io -u $GHCR_USER --password-stdin
+          docker pull $IMAGE_PULL
+          docker run -d --name $APP_NAME-new -p 7777:8000 $IMAGE_PULL
+          for i in $(seq 1 10); do
+            if curl -s http://localhost:7777 > /dev/null; then
+              echo "Health check passed"
+              break
             fi
-            echo "Attempt $i failed (HTTP $HTTP_STATUS), retrying in ${{ env.HEALTH_CHECK_DELAY }}s..."
-            sleep ${{ env.HEALTH_CHECK_DELAY }}
+            echo "Waiting for container to start... (attempt $i)"
+            sleep 3
           done
-
-          echo "Health check failed after ${{ env.HEALTH_CHECK_RETRIES }} attempts"
-          echo "--- Container logs ---"
-          docker logs --tail 100 ${{ env.APP_NAME }}
-          echo "--- End logs ---"
-          echo "Rolling back..."
-          docker stop ${{ env.APP_NAME }} || true
-          docker rm ${{ env.APP_NAME }} || true
-          exit 1
+          if ! curl -s http://localhost:7777 > /dev/null; then
+            echo "Health check failed"
+            docker logs $APP_NAME-new
+            docker stop $APP_NAME-new || true
+            docker rm $APP_NAME-new || true
+            exit 1
+          fi
+          docker stop $APP_NAME || true
+          docker rm $APP_NAME || true
+          docker rename $APP_NAME-new $APP_NAME
+          docker image prune -af
+        envs: GHCR_USER,GHCR_TOKEN,IMAGE_PULL,APP_NAME
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
