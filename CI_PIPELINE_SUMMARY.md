@@ -1,53 +1,85 @@
-## Pipeline Walkthrough for Developers
+# Developer Guide: CI/CD Pipeline
 
-### Overview
-This is a full CI/CD pipeline for a Next.js service that builds, tests, scans, and deploys a Dockerized application. Jobs run sequentially with dependencies to ensure quality at each stage.
+This pipeline automates building, testing, and deploying your Node.js application to an EC2 production instance. Here's how each component works:
 
-### Stage 1: Code Quality (`validate-code`)
-**Purpose**: Enforce coding standards before any testing or building.
-- Runs ESLint for code quality checks
-- Verifies Prettier formatting consistency
-- Performs TypeScript type checking
-- Uses Node.js 20 with npm caching for faster installs
+## Pipeline Architecture
 
-### Stage 2: Unit Tests (`test-unit`)
-**Purpose**: Validate business logic and catch regressions.
-- Runs Jest tests with coverage reporting
-- Uploads test reports and build artifacts (`dist/`) as GitHub artifacts
-- Runs only after code quality passes
+```mermaid
+graph LR
+    A[Install] --> B[Lint]
+    B --> C[Test]
+    C --> D[Build & Push]
+    D --> E[Deploy]
+```
 
-### Stage 3: Build & Security (`build-package`)
-**Purpose**: Create deployable artifacts and validate security.
-- Builds the Next.js production bundle
-- Builds a Docker image using GitHub Actions cache
-- **Security scan**: Uses Trivy to check for critical/high vulnerabilities in the image
-- **Conditional push**: Only pushes the image to GHCR on main branch pushes
-- Tags images with both commit SHA and `latest`
+All stages run sequentially - each job must succeed before the next begins.
 
-### Stage 4: Production Deploy (`deploy-ec2`)
-**Purpose**: Deploy to production with safety checks.
-- **Condition**: Only runs on pushes to `main` (not PRs)
-- **Environment**: Uses `production` environment for approval gates
-- **Concurrency**: Uses `deploy-production` group to prevent parallel deployments
-- **Deployment process**:
-  1. Logs into GHCR with GitHub token
-  2. Pulls the new Docker image
-  3. Stops and removes existing container
-  4. Starts new container with environment variables and resource limits (512MB RAM, 1 CPU)
-  5. Runs health checks (10 attempts, 3s delay)
-  6. **Automatic rollback**: If health checks fail, stops container and exits with error
+## Job Details
 
-### Workflow Concurrency
-- Uses `group: workflow-ref` to cancel in-progress runs for the same branch
-- Prevents redundant deployments when multiple pushes happen quickly
+### 1. Install Dependencies (`install-install`)
+**Purpose**: Create a reproducible dependency installation environment.
+**What happens**:
+- Checks out your code
+- Sets up Node.js 20 with npm caching
+- Runs `npm ci` for clean, locked dependency installation
+**Key detail**: Runs on every PR/push to establish a baseline
 
-### Key Connections
-1. `validate-code` → `test-unit` → `build-package` (sequential dependency)
-2. `build-package` → `deploy-ec2` (only for main branch pushes)
-3. Artifacts flow: Test reports → Build artifacts → Docker image → EC2 deployment
+### 2. Lint Code (`lint-lint`)
+**Purpose**: Enforce code quality standards before testing.
+**What happens**:
+- Re-checks out code and sets up Node.js (fresh environment)
+- Runs `npm run lint` to check style/conventions
+**Special behavior**: Skipped during local testing with `act` (uses `if: ${{ env.ACT != 'true' }}`)
 
-### Local Development Notes
-- Run `npm run lint`, `npm run format:check`, and `npm run type-check` to validate locally
-- Tests: `npm test -- --coverage --ci`
-- Build: `npm run build`
-- Docker: Image is built with multi-stage caching via GitHub Actions cache
+### 3. Run Tests (`test-test`)
+**Purpose**: Validate application functionality.
+**What happens**:
+- Runs your test suite via `npm test`
+- **Important**: Uploads test reports and build artifacts to GitHub for later inspection
+**Failure impact**: Prevents any builds or deployments from proceeding
+
+### 4. Build and Push Docker Image (`build-build`)
+**Purpose**: Create a deployable container image.
+**What happens**:
+- Sets up Docker Buildx for efficient builds
+- Authenticates with GitHub Container Registry (GHCR)
+- Builds image using your Dockerfile and pushes with two tags:
+  - `ghcr.io/your-repo/{commit-sha}` - immutable version
+  - `ghcr.io/your-repo/latest` - always points to most recent build
+**Permission needed**: Requires `packages: write` to push to GHCR
+
+### 5. Deploy to EC2 (`deploy-deploy`)
+**Purpose**: Perform zero-downtime deployment to production.
+**What happens**:
+- Connects via SSH to your EC2 instance using stored key
+- Executes this deployment sequence:
+  1. Login to GHCR and pull new image
+  2. Stop and remove old container (if exists)
+  3. Start new container in parallel with health check monitoring
+  4. Wait up to 30 seconds for health check to pass
+  5. If healthy: stop old, rename new container to expected name
+  6. If unhealthy: clean up and exit with failure
+**Safety features**:
+- Automatic rollback if health check fails
+- Cleans up unused Docker images
+- Uses `production` environment (may require manual approval)
+
+## Environment Configuration
+| Variable | Purpose | Location |
+|----------|---------|----------|
+| `NODE_VERSION` | Node.js version (20) | Top-level env |
+| `GHCR_IMAGE` | Full GHCR image path | Top-level env |
+| `EC2_INSTANCE` | Target EC2 instance ID | Top-level env |
+| `DEPLOY_USER` | SSH username for deployment | Top-level env |
+
+## Required Secrets
+- `EC2_SSH_KEY`: SSH private key for EC2 deployment
+- `GITHUB_TOKEN`: Provided automatically for GHCR operations
+
+## Troubleshooting
+1. **Health check failures**: Check `/health` endpoint availability and container logs
+2. **Deployment stalls**: Verify SSH connectivity and EC2 security groups allow port 7777
+3. **Build failures**: Ensure Dockerfile is in repository root and dependencies are properly configured
+
+## Local Development
+Use [Act](https://github.com/nektos/act) for local testing. Jobs with `if: ${{ env.ACT != 'true' }}` will be skipped automatically.
